@@ -63,7 +63,7 @@ with st.sidebar:
             replay["running"] = False
 
 
-@st.fragment(run_every=0.25 if replay is not None and replay["running"] else None)
+@st.fragment(run_every=0.5 if replay is not None and replay["running"] else None)
 def monitor():
     if replay is None:
         st.info("Start a replay to see the ranked estimates and capacity decisions.")
@@ -117,14 +117,16 @@ def monitor():
         else:
             st.caption("No estimated shares reached 1% in this window.")
     if replay["history"]:
-        st.subheader("Completed windows")
-        history = list(replay["history"])
-        capacity_plot, throughput_plot = st.columns(2)
-        with capacity_plot:
-            st.line_chart(history, x="Window", y="Capacity", alt="Candidate capacity by window")
-        with throughput_plot:
-            st.line_chart(history, x="Window", y="Updates / second", alt="Update throughput by window")
-        st.dataframe(history, hide_index=True)
+        completed = st.expander("Completed windows", key="completed_windows", on_change="rerun")
+        if completed.open:
+            with completed:
+                history = list(replay["history"])
+                capacity_plot, throughput_plot = st.columns(2)
+                with capacity_plot:
+                    st.line_chart(history, x="Window", y="Capacity", alt="Candidate capacity by window")
+                with throughput_plot:
+                    st.line_chart(history, x="Window", y="Updates / second", alt="Update throughput by window")
+                st.dataframe(history, hide_index=True)
 
     if not replay["running"]:
         st.download_button("Download latest snapshot", data=json.dumps(
