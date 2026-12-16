@@ -180,6 +180,9 @@ class Detector:
             self.sketch.reset()
 
 
+INPUT_PAUSED = object()
+
+
 def reports(events, detector, *, window=WINDOW, interval=1000):
     if not 1 <= window <= WINDOW or interval < 1:
         raise ValueError("Use a window in 1..10000 and a positive reporting interval")
@@ -188,6 +191,12 @@ def reports(events, detector, *, window=WINDOW, interval=1000):
     window_id = 1
     count = update_ns = 0
     while event is not None:
+        if event is INPUT_PAUSED:
+            yield None
+            event = next(events, None)
+            if event is None and count:
+                yield detector.snapshot(window_id, count, final=True, update_ns=update_ns)
+            continue
         started = perf_counter_ns()
         detector.update(event.key)
         update_ns += perf_counter_ns() - started
@@ -203,3 +212,8 @@ def reports(events, detector, *, window=WINDOW, interval=1000):
         if full:
             window_id += 1
             count = update_ns = 0
+        if event is INPUT_PAUSED and (full or count % interval == 0):
+            # The snapshot already gave the caller a chance to refresh.
+            event = next(events, None)
+            if event is None and count:
+                yield detector.snapshot(window_id, count, final=True, update_ns=update_ns)

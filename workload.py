@@ -6,6 +6,8 @@ from math import isfinite
 
 import numpy as np
 
+from detector import INPUT_PAUSED
+
 MAX_KEY = (1 << 32) - 1 - 0x0A000001
 BURST_KEY = 50_001
 PHASES = (
@@ -92,6 +94,9 @@ class Ingestion:
 
     def accept(self, events):
         for event in events:
+            if event is INPUT_PAUSED:
+                yield event
+                continue
             if (event is None or type(event.id) is not int or event.id <= self.last_id
                     or type(event.key) is not int or not 0 <= event.key <= MAX_KEY
                     or type(event.time) not in (float, int) or not isfinite(event.time)

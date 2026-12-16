@@ -1,5 +1,10 @@
 """Run with uv run --locked --extra dashboard python check_dashboard.py."""
+from unittest.mock import Mock, patch
+
 from streamlit.testing.v1 import AppTest
+
+from detector import INPUT_PAUSED
+from workload import Event
 
 
 if __name__ == "__main__":
@@ -16,3 +21,16 @@ if __name__ == "__main__":
     assert not app.exception
     assert app.metric[1].value == "5,000"
     assert any("Next capacity" in table.value for table in app.dataframe)
+
+    consumer = Mock()
+    records = iter([INPUT_PAUSED, Event(1, 0.0, 42)])
+    with patch("kafka_replay.subscribe", return_value=(consumer, records)):
+        app = AppTest.from_file("dashboard.py", default_timeout=30).run()
+        app.checkbox[0].check()
+        next(button for button in app.button if button.label == "Start replay").click().run()
+        assert not app.exception and "Kafka is ready" in app.info[0].value
+        app.run()
+        assert not app.exception and app.metric[1].value == "1"
+        app.run()
+        assert not app.exception
+    consumer.close.assert_called_once()

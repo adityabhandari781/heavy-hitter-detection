@@ -15,6 +15,26 @@ Open `http://127.0.0.1:8501` for the dashboard.
 
 Start a replay with the default synthetic pilot or upload a CSV. The dashboard shows estimated top 10, estimated 1% heavy hitters, measured update throughput, and capacity decisions. A fixed detector can replay the same source for a visual comparison.
 
+## Replay through Kafka
+
+Open Docker Desktop in Linux containers mode and wait for the engine to start. In PowerShell, from this folder, start the broker and create the topic. If the topic command reports that the broker is still starting, retry it once the broker is ready.
+
+```powershell
+docker compose up -d
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server 127.0.0.1:9092 --create --if-not-exists --topic heavy-hitter-events --partitions 1 --replication-factor 1 --config retention.bytes=250000000 --config retention.ms=86400000 --config segment.bytes=33554432 --config segment.ms=3600000
+uv run --locked --extra dashboard --with confluent-kafka==2.16.2 python -m streamlit run dashboard.py --server.address 127.0.0.1
+```
+
+Select **Use Kafka input** and click **Start replay**. Wait for **Kafka is ready**, then publish from a second PowerShell window in this folder. The consumer starts at the end of the topic each time, so start it before the publisher. Run one publisher replay at a time.
+
+```powershell
+uv run --locked --with confluent-kafka==2.16.2 python kafka_replay.py publish --workload pilot --seed 42
+```
+
+For a CSV, use `publish --csv results/pilot.csv`. The seeded pilot produces 200,000 events in 20 windows. To run the broker check, create a second topic named `heavy-hitter-test` with the same topic command and run `uv run --locked --with confluent-kafka==2.16.2 python check_kafka.py --broker`. Omit `--broker` to run the replay checks without Kafka.
+
+`docker compose stop` stops the broker and keeps its volume. Start it again with `docker compose up -d`. If Docker reports a missing Linux engine, check `docker info` in a regular PowerShell window after opening Docker Desktop. This setup uses local port 9092. Allow about 1–2 GB extra disk space. The replay topic targets 250 MB or 24 hours of retention, with segment-based cleanup.
+
 ## Reproduce the experiment
 
 ```powershell
