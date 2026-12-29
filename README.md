@@ -1,21 +1,59 @@
 # Adaptive Heavy Hitter
 
-A local Python prototype for finding frequent source IPs in a request stream. It uses a fixed 40 KiB Count-Min Sketch and an indexed Space Saving heap. The detector counts in 10,000-request tumbling windows and uses only the previous window's replacement rate to choose the next window's candidate capacity.
+A local Python prototype for finding frequent source IPs in a request stream. It counts in 10,000-request tumbling windows using Count-Min Sketch and an indexed Space Saving heap. The original adaptive policy changes candidate capacity from the previous window's replacement rate. The uncertainty-guided research variant certifies candidate completeness and adapts both candidate capacity and sketch width.
 
 ## Run on Windows
 
-Requires Python 3.12–3.14 and uv. Run these commands in PowerShell from this directory. uv creates and manages the local `.venv` automatically.
+Run these commands in PowerShell from the project directory. Both setups require Python 3.12–3.14.
+
+### Using pip
+
+Create a fresh virtual environment and install the dependencies. If you already have a `.venv` managed by uv, use a different folder name throughout these commands.
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install numpy==2.3.5 psutil==7.2.2 streamlit==1.67.0 altair==6.3.0
+python check.py
+python -m streamlit run dashboard.py --server.address 127.0.0.1
+```
+
+Replace `-3.13` with `-3.12` or `-3.14` if needed. If PowerShell blocks activation, use `.\.venv\Scripts\python.exe` in place of `python` in every command.
+
+For the benchmarks, CSV generation and report commands below, start each command at `python` and keep the remaining arguments. For example, regenerate the report after the held-out runs with `python research_report.py`.
+
+### Using uv
+
+uv creates and manages the local `.venv` automatically.
 
 ```powershell
 uv run --locked python check.py
 uv run --locked --extra dashboard python -m streamlit run dashboard.py --server.address 127.0.0.1
 ```
 
+### Dashboard
+
 Open `http://127.0.0.1:8501` for the dashboard.
 
 Start a replay with the default synthetic pilot or upload a CSV. The dashboard shows estimated top 10, estimated 1% heavy hitters, measured update throughput, and capacity decisions. A fixed detector can replay the same source for a visual comparison.
 
+Select **Compare adaptive detectors** to feed both adaptive policies the same accepted events. The proposed method shows frequency bounds, confirmed and possible threshold heavy hitters, a bound on the frequency of any untracked key, certificate status, and the next configuration. The first comparison calibrates the feasible configurations. Select **mixed-shift** to demonstrate a uniform-to-burst-to-uniform distribution.
+
+## Reproduce the uncertainty-guided study
+
+```powershell
+uv run --locked python check.py
+uv run --locked python experiment.py benchmark --uncertainty --workloads pilot low-skew uniform near-threshold mixed-shift --seeds 42 43 --budget 131072 --output results/uncertainty-dev-128k.json
+uv run --locked python experiment.py benchmark --uncertainty --workloads pilot low-skew uniform near-threshold mixed-shift --seeds 201 202 203 204 205 --budget 131072 --output results/uncertainty-heldout-128k.json
+```
+
+Repeat the held-out command with `--budget 262144` and `--budget 1048576`, and distinct filenames ending in `256k.json` and `1024k.json`. The research mode reports certificate coverage, ambiguous memberships, frequency intervals, widths, snapshot cost and sampled detector memory alongside accuracy and update-only timing.
+
+See the [research report](docs/uncertainty-research-report.md) for the proof, comparisons, and limitations. A completeness certificate means every true threshold heavy hitter is present among the candidates for the observed window. Exact-set certification additionally requires that no tracked key has an ambiguous membership.
+
 ## Replay through Kafka
+
+**pip users** can install the Kafka client once in the same environment with `python -m pip install confluent-kafka==2.16.2`. Run the Docker commands below as written, then start the dashboard with the pip command above. In the second PowerShell window, activate the same environment and run `python kafka_replay.py publish --workload pilot --seed 42` when the dashboard says **Kafka is ready**. Use `python check_kafka.py --broker` for the broker check described below.
 
 Open Docker Desktop in Linux containers mode and wait for the engine to start. In PowerShell, from this folder, start the broker and create the topic. If the topic command reports that the broker is still starting, retry it once the broker is ready.
 

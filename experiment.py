@@ -13,8 +13,8 @@ from time import perf_counter_ns
 import numpy as np
 import psutil
 
-from detector import BUDGET, CAPACITIES, WINDOW, Detector, Snapshot
-from workload import BURST_KEY, MAX_KEY, WORKLOADS, Ingestion, generate, read_csv, write_csv
+from detector import BUDGET, CAPACITIES, WINDOW, WIDTH, WIDTHS, CertifiedDetector, Detector, Snapshot
+from workload import BURST_KEY, MAX_KEY, WORKLOADS, RESEARCH_WORKLOADS, Ingestion, generate, read_csv, write_csv
 
 PROCESS = psutil.Process()
 
@@ -35,12 +35,13 @@ def state_bytes(root):
             pending.extend(obj.values())
         elif isinstance(obj, (tuple, list)):
             pending.extend(obj)
-        else:
-            pending.extend(getattr(obj, attr) for attr in getattr(type(obj), "__slots__", ()))
+        elif getattr(type(obj), "__slots__", ()):
+            pending.extend(getattr(obj, attr) for cls in type(obj).__mro__
+                           for attr in cls.__dict__.get("__slots__", ()) if hasattr(obj, attr))
     return total
 
 
-def calibrate(budget):
+def calibrate(budget, *, research=False):
     calibration = {}
     for hybrid in (False, True):
         measured = {}
@@ -52,6 +53,8 @@ def calibrate(budget):
                 detector.update(MAX_KEY - index)
                 if (index + 1) % 100 == 0:
                     structural_peak = max(structural_peak, state_bytes(detector))
+            if research:
+                structural_peak += state_bytes(detector.snapshot(1, WINDOW, final=True)) + 4096
 
             tracemalloc.start()
             try:
@@ -59,6 +62,9 @@ def calibrate(budget):
                 detector.tracker.reset(capacity)
                 for index in range(WINDOW):
                     detector.update(MAX_KEY - index)
+                if research:
+                    snapshot = detector.snapshot(1, WINDOW, final=True)
+                    detector.advance(snapshot)
                 _, traced_peak = tracemalloc.get_traced_memory()
             finally:
                 tracemalloc.stop()
@@ -86,6 +92,7 @@ def metrics(actual, snapshot):
         "threshold_recall": matches / len(actual_heavy) if actual_heavy else None,
         "threshold_fp": len(predicted - actual_heavy),
         "threshold_fn": len(actual_heavy - predicted),
+        "threshold_f1": 2 * matches / (len(predicted) + len(actual_heavy)) if predicted or actual_heavy else None,
         "precision_at_10": overlap / len(predicted_top),
         "recall_at_10": overlap / len(ranked),
         "mean_relative_error": mean(abs(estimates.get(key, 0) - actual[key]) / actual[key]
@@ -100,14 +107,47 @@ def increment(counts):
     return update
 
 
-def evaluate(chunks, method, feasible, budget, interval):
-    detector = make_detector(method, feasible)
+def calibrate_certified(budget):
+    costs = {}
+    for width in WIDTHS:
+        for capacity in CAPACITIES:
+            detector = CertifiedDetector(capacity, width=width)
+            for key in range(MAX_KEY-WINDOW, MAX_KEY):
+                detector.update(key)
+            base = state_bytes(detector)
+            tracemalloc.start()
+            snapshot = detector.snapshot(1, WINDOW, final=True)
+            detector.advance(snapshot)
+            _, peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            # shortcut: observed peak plus configuration reserve; use packed storage for a strict byte cap.
+            # Include the retained snapshot, temporary scratch, and simultaneous old/new sketch.
+            costs[capacity, width] = base + max(peak, state_bytes(snapshot) + snapshot.scratch_bytes) + 8192
+    return {pair: cost for pair, cost in costs.items() if cost <= budget}
+
+
+def verify_certificate(actual, snapshot):
+    bounds = {key: (lo, hi) for key, lo, hi in snapshot.bounds}
+    assert all(lo <= actual[key] <= hi for key, (lo, hi) in bounds.items())
+    assert max((count for key, count in actual.items() if key not in bounds), default=0) <= snapshot.unseen_residual
+    true = {key for key, count in actual.items() if count * 100 >= snapshot.events}
+    assert set(snapshot.confirmed) <= true
+    if snapshot.complete:
+        assert true <= bounds.keys()
+    if snapshot.exact_set:
+        assert set(snapshot.confirmed) == true
+
+
+def evaluate(chunks, method, feasible, budget, interval, configurations=None):
+    detector = make_detector(method, feasible, configurations)
     results = []
     for window_id, keys in enumerate(chunks, 1):
         actual = Counter()
         onset = delay = None
         has_burst = BURST_KEY in keys
         peak = samples = total = 0
+        snapshot_ns = certificate_samples = certificate_complete = 0
+        snapshot_peak = 0
         if method[0] == "exact":
             update = increment(actual)
         else:
@@ -126,12 +166,21 @@ def evaluate(chunks, method, feasible, budget, interval):
                 total += size
                 if detector and size > budget:
                     raise ValueError(f"{method[0]} exceeded the measured state allowance in window {window_id}")
-                if final or (onset is not None and delay is None):
+                if final or configurations is not None or (onset is not None and delay is None):
                     if detector:
                         snapshot = detector.snapshot(window_id, n, final=final)
                     else:
                         ranked = sorted(actual.items(), key=lambda pair: (-pair[1], pair[0]))
                         snapshot = Snapshot(window_id, n, None, 0, ranked, final)
+                    snapshot_ns += snapshot.snapshot_ns
+                    if configurations is not None and detector:
+                        snapshot_peak = max(snapshot_peak, size + state_bytes(snapshot) + snapshot.scratch_bytes)
+                        if snapshot_peak > budget:
+                            raise ValueError(f"{method[0]} exceeded measured snapshot allowance ({snapshot_peak})")
+                    if snapshot.bounds is not None:
+                        verify_certificate(actual, snapshot)
+                        certificate_samples += 1
+                        certificate_complete += snapshot.complete
                     if onset is not None and delay is None and BURST_KEY in dict(snapshot.threshold):
                         delay = n - onset
         if detector and len(keys) == WINDOW:
@@ -144,13 +193,30 @@ def evaluate(chunks, method, feasible, budget, interval):
             "burst_threshold_onset": onset, "detection_delay_events": delay,
             "missed_detection": onset is not None and delay is None,
             "decision": asdict(snapshot.decision) if snapshot.decision else None,
+            "width": snapshot.width, "snapshot_ns": snapshot_ns,
+            "snapshot_peak_bytes": snapshot_peak or None,
+            "certificate_samples": certificate_samples, "certificate_complete": certificate_complete,
+            "complete": snapshot.complete, "exact_set": snapshot.exact_set,
+            "confirmed": snapshot.confirmed, "possible": snapshot.possible,
+            "unseen_heap": snapshot.unseen_heap, "unseen_raw": snapshot.unseen_raw,
+            "unseen_residual": snapshot.unseen_residual,
+            "mean_interval_width": mean(hi-lo for _, lo, hi in snapshot.bounds) if snapshot.bounds else None,
         }
         results.append(record | metrics(actual, snapshot))
     return results
 
 
-def make_detector(method, feasible):
+def make_detector(method, feasible, configurations=None):
     name, capacity, hybrid = method
+    if name.startswith("certified"):
+        policy = {"certified-fixed": "fixed", "certified-candidate": "candidate",
+                  "certified-joint": "joint"}[name]
+        pairs = configurations if policy == "joint" else {
+            pair: cost for pair, cost in configurations.items() if pair[1] == WIDTH}
+        if not pairs:
+            pairs = {pair: cost for pair, cost in configurations.items()
+                     if pair[1] == min(p[1] for p in configurations)}
+        return CertifiedDetector(capacity, configurations=pairs, policy=policy)
     return Detector(capacity, hybrid=hybrid, adaptive=name == "adaptive",
                     feasible=feasible) if name != "exact" else None
 
@@ -162,7 +228,7 @@ def timing(chunks, method, windows, *, latency=False):
         if method[0] == "exact":
             update = increment(Counter())
         else:
-            detector = Detector(record["capacity"], hybrid=method[2])
+            detector = Detector(record["capacity"], hybrid=method[2], width=record["width"] or WIDTH)
             update = detector.update
         if latency:
             for index, key in enumerate(keys):
@@ -184,7 +250,7 @@ def timing(chunks, method, windows, *, latency=False):
 
 
 def run(args):
-    calibration, feasible = calibrate(args.budget)
+    calibration, feasible = calibrate(args.budget, research=args.uncertainty)
     fixed = [capacity for capacity, row in calibration["space-saving"].items()
              if max(row.values()) <= args.budget]
     if not fixed:
@@ -193,6 +259,11 @@ def run(args):
     methods += [(f"space-saving-{m}", m, False) for m in sorted(set(fixed[:3] + [max(fixed)]))]
     methods += [(f"hybrid-{m}", m, True) for m in sorted({64, max(feasible)})]
     methods.append(("adaptive", 64, True))
+    configurations = calibrate_certified(args.budget) if args.uncertainty else None
+    if args.uncertainty:
+        if not configurations:
+            raise ValueError("No certified configuration fits the measured budget")
+        methods += [(name, 64, True) for name in ("certified-fixed", "certified-candidate", "certified-joint")]
     cpu = platform.processor()
     if not cpu and Path("/proc/cpuinfo").is_file():
         cpu = next((line.partition(":")[2].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
@@ -209,6 +280,9 @@ def run(args):
         "feasible_hybrid_capacities": feasible,
         "runs": [],
     }
+    if configurations:
+        metadata["certified_configurations"] = [{"capacity": m, "width": w, "estimated_peak_bytes": cost}
+                                                for (m, w), cost in configurations.items()]
     sources = [(workload, seed) for workload in args.workloads for seed in args.seeds]
     if args.csv:
         sources = [("csv", None)]
@@ -223,7 +297,7 @@ def run(args):
             raise ValueError("The replay contains no accepted records")
         chunks = [keys[i:i + WINDOW] for i in range(0, len(keys), WINDOW)]
         for method in methods:
-            windows = evaluate(chunks, method, feasible, args.budget, args.interval)
+            windows = evaluate(chunks, method, feasible, args.budget, args.interval, configurations)
             timing(chunks, method, windows)
             latency = timing(chunks, method, windows, latency=True)
             metadata["runs"].append({
@@ -244,9 +318,10 @@ def main():
     csv_command = commands.add_parser("generate", help="Export a seeded workload to CSV")
     csv_command.add_argument("output", type=Path)
     csv_command.add_argument("--seed", type=int, default=42)
-    csv_command.add_argument("--workload", choices=WORKLOADS, default="pilot")
+    csv_command.add_argument("--workload", choices=RESEARCH_WORKLOADS, default="pilot")
     benchmark = commands.add_parser("benchmark", help="Evaluate matched replays")
-    benchmark.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=WORKLOADS)
+    benchmark.add_argument("--workloads", nargs="+", choices=RESEARCH_WORKLOADS, default=WORKLOADS)
+    benchmark.add_argument("--uncertainty", action="store_true")
     benchmark.add_argument("--seeds", nargs="+", type=int, default=[101, 102, 103, 104, 105])
     benchmark.add_argument("--interval", type=int, default=100)
     benchmark.add_argument("--budget", type=int, default=BUDGET)
@@ -263,6 +338,8 @@ def main():
         else:
             if args.interval < 1:
                 raise ValueError("Reporting interval must be positive")
+            if args.uncertainty and args.output == Path("results/benchmark.json"):
+                raise ValueError("Choose a separate --output for the uncertainty benchmark")
             run(args)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))

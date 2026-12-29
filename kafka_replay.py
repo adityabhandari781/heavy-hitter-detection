@@ -5,7 +5,7 @@ from pathlib import Path
 from time import monotonic
 
 from detector import INPUT_PAUSED
-from workload import Event, Ingestion, WORKLOADS, generate, read_csv
+from workload import Event, Ingestion, RESEARCH_WORKLOADS, generate, read_csv
 
 BROKER = "127.0.0.1:9092"
 TOPIC = "heavy-hitter-events"
@@ -104,7 +104,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["publish"])
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--workload", choices=WORKLOADS, default="pilot")
+    parser.add_argument("--workload", choices=RESEARCH_WORKLOADS, default="pilot")
     parser.add_argument("--csv", type=Path)
     args = parser.parse_args()
     try:

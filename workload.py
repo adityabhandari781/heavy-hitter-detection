@@ -18,6 +18,7 @@ PHASES = (
 )
 FIELDS = ("event_id", "event_time", "item_id", "source_ip", "phase")
 WORKLOADS = ("pilot", "low-skew", "uniform", "near-threshold")
+RESEARCH_WORKLOADS = (*WORKLOADS, "mixed-shift")
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +34,17 @@ def ip(key):
 
 
 def generate(seed=42, *, workload="pilot", phase_size=None):
+    if workload == "mixed-shift":
+        rng = np.random.default_rng(seed)
+        phases = (("Uniform", 13_000, 0), ("Burst", 14_000, 0.08), ("Uniform again", 13_000, 0))
+        index = 0
+        for phase, size, probability in phases:
+            for key in rng.integers(0, 20_000, size):
+                if probability and rng.random() < probability:
+                    key = BURST_KEY
+                yield Event(index + 1, index / 2000, int(key), phase)
+                index += 1
+        return
     skew = {"pilot": 1.2, "low-skew": 0.7, "uniform": 0.0, "near-threshold": 0.0}[workload]
     size = (50_000 if workload == "pilot" else 10_000) if phase_size is None else phase_size
     if size < 1:

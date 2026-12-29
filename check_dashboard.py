@@ -34,3 +34,37 @@ if __name__ == "__main__":
         app.run()
         assert not app.exception
     consumer.close.assert_called_once()
+
+    with patch("experiment.calibrate_certified", return_value={(64, 2048): 100000}):
+        comparison = AppTest.from_file("dashboard.py", default_timeout=30).run()
+        next(box for box in comparison.selectbox if box.label == "Detector").select("Compare adaptive detectors")
+        next(button for button in comparison.button if button.label == "Start replay").click().run()
+        assert not comparison.exception
+        assert any(h.value == "Uncertainty-guided adaptive" for h in comparison.subheader)
+        comparison.number_input[1].set_value(10_000)
+        next(button for button in comparison.button if button.label == "Start replay").click().run()
+        comparison.session_state["completed_windows"] = True
+        comparison.run()
+        assert not comparison.exception
+        assert any("Proposed capacity" in table.value for table in comparison.dataframe)
+        consumer = Mock()
+        with patch("kafka_replay.subscribe", return_value=(consumer, iter([INPUT_PAUSED, Event(1, 0.0, 42)]))):
+            comparison.checkbox[0].check()
+            next(button for button in comparison.button if button.label == "Start replay").click().run()
+            assert "Kafka is ready" in comparison.info[0].value
+            comparison.run()
+            assert not comparison.exception
+            snapshot = comparison.session_state["replay"]["snapshot"]
+            assert snapshot.events == snapshot.comparison.events == 1
+            assert snapshot.top == snapshot.comparison.top
+            comparison.run()
+            assert not comparison.exception
+        consumer.close.assert_called_once()
+
+        waiting = Mock()
+        with patch("kafka_replay.subscribe", return_value=(waiting, iter([INPUT_PAUSED, INPUT_PAUSED]))):
+            next(button for button in comparison.button if button.label == "Start replay").click().run()
+            next(button for button in comparison.button if button.label == "Stop replay").click().run()
+            assert not comparison.exception
+            assert not comparison.session_state["replay"]["running"]
+        waiting.close.assert_called_once()

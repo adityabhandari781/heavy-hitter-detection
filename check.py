@@ -3,9 +3,9 @@ from collections import Counter
 from io import StringIO
 from random import Random
 
-from detector import CAPACITIES, Controller, Detector, Sketch, SpaceSaving, reports
-from experiment import evaluate, timing
-from workload import BURST_KEY, Ingestion, generate, read_csv, write_csv
+from detector import CAPACITIES, WIDTHS, CertifiedDetector, ComparisonDetector, Controller, Detector, Sketch, Snapshot, SpaceSaving, reports
+from experiment import evaluate, timing, verify_certificate
+from workload import BURST_KEY, WORKLOADS, Ingestion, generate, read_csv, write_csv
 
 
 def main():
@@ -63,6 +63,77 @@ def main():
     assert window["decision"] is None and window["top"][0] == (BURST_KEY, 100)
     timing([keys], ("adaptive", 64, True), windows)
     assert window["events_per_second"] > 0
+    for width in WIDTHS:
+        certified = CertifiedDetector(32, width=width)
+        actual = Counter(rng.randrange(100) for _ in range(1000))
+        for key, count in actual.items():
+            for _ in range(count):
+                certified.update(key)
+        before = certified.sketch.counters[:]
+        assert not CertifiedDetector().snapshot(1, 0, final=False).complete
+        snapshot = certified.snapshot(1, 1000, final=True)
+        verify_certificate(actual, snapshot)
+        assert before == certified.sketch.counters
+        certified.advance(snapshot)
+        assert not any(certified.sketch.counters)
+    collision = CertifiedDetector(32, width=512)
+    bucket = next(collision.sketch.indices(1))
+    colliding_key = next(key for key in range(2, 10000)
+                         if next(collision.sketch.indices(key)) == bucket)
+    for _ in range(99):
+        collision.update(1)
+    collision.update(colliding_key)
+    assert collision.sketch.counters[bucket] == 100
+    snapshot = collision.snapshot(1, 100, final=True)
+    verify_certificate(Counter({1: 99, colliding_key: 1}), snapshot)
+    assert snapshot.exact_set and set(snapshot.confirmed) == {1, colliding_key}
+
+    totals = [0, 0, 0]
+    for workload in WORKLOADS:
+        certified = CertifiedDetector()
+        actual = Counter()
+        for event in generate(42, workload=workload):
+            certified.update(event.key)
+            actual[event.key] += 1
+            if event.id % 10_000 == 0:
+                snapshot = certified.snapshot(event.id // 10000, 10000, final=True)
+                verify_certificate(actual, snapshot)
+                for index, bound in enumerate((snapshot.unseen_heap, snapshot.unseen_raw, snapshot.unseen_residual)):
+                    totals[index] += bound < 100
+                certified.advance(snapshot)
+                actual.clear()
+    assert totals == [20, 28, 32], totals
+    print("Seed-42 certification counts:", totals)
+    configurations = {(m, w): m * 100 + w for m in (32, 64, 128) for w in WIDTHS}
+    candidate = CertifiedDetector(configurations=configurations, policy="candidate")
+    for window_id in (1, 2):
+        for _ in range(100):
+            candidate.update(1)
+        stable = candidate.snapshot(window_id, 100, final=True)
+        assert stable.exact_set
+        candidate.advance(stable)
+    assert candidate.tracker.capacity == 32 and candidate.sketch.width == 2048
+    uncertain = Snapshot(3, 10000, 64, 1000, [], True, width=2048, bounds=[],
+                         unseen_heap=200, unseen_raw=150, unseen_residual=100, residual_max=100)
+    joint = CertifiedDetector(configurations=configurations, policy="joint")
+    assert not uncertain.complete
+    joint.advance(uncertain)
+    assert (joint.tracker.capacity, joint.sketch.width) == (64, 4096)
+    candidate = CertifiedDetector(configurations=configurations, policy="candidate")
+    candidate.advance(uncertain)
+    assert (candidate.tracker.capacity, candidate.sketch.width) == (128, 2048)
+    small = CertifiedDetector(configurations={(32, 512): 1}, policy="joint")
+    assert (small.tracker.capacity, small.sketch.width) == (32, 512)
+    restricted = CertifiedDetector(configurations={(64, 2048): 1}, policy="joint")
+    restricted.advance(uncertain)
+    assert "no feasible growth" in uncertain.decision.reason
+    assert (restricted.tracker.capacity, restricted.sketch.width) == (64, 2048)
+    both = ComparisonDetector(Detector(adaptive=True),
+                              CertifiedDetector(configurations=configurations, policy="joint"))
+    paired = list(reports(generate(42, phase_size=2), both, window=3, interval=2))
+    assert all(s.events == s.comparison.events and s.window_id == s.comparison.window_id for s in paired)
+    assert paired[-1].final and paired[-1].comparison.decision is None
+    assert paired[1].comparison.decision.next_capacity in CAPACITIES
     print("Detector, controller, ingestion, pilot, and evaluation checks passed.")
 
 
